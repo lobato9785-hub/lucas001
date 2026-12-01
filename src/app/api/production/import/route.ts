@@ -65,28 +65,6 @@ export async function POST(req: NextRequest) {
 
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL ausente');
     const sql = neon(process.env.DATABASE_URL);
-    // Migra registros legados em uma instrução separada. Fazer isso dentro do mesmo
-    // comando do UPSERT pode fazer o PostgreSQL tentar alterar a mesma linha duas vezes.
-    await sql.query(`
-      UPDATE process_schedule old
-      SET operation_type = 'DOBRA INFERIOR', updated_at = NOW()
-      WHERE old.process_type = 'DOBRADEIRA'
-        AND old.operation_type = 'DOBRA'
-        AND EXISTS (
-          SELECT 1
-          FROM jsonb_to_recordset($1::jsonb) AS i(
-            process_type text, operation_type text, op_number text,
-            scheduled_date date, series_start text, series_end text
-          )
-          WHERE i.process_type = 'DOBRADEIRA'
-            AND i.operation_type = 'DOBRA INFERIOR'
-            AND i.op_number = old.op_number
-            AND i.scheduled_date = old.scheduled_date
-            AND COALESCE(i.series_start,'') = COALESCE(old.series_start,'')
-            AND COALESCE(i.series_end,'') = COALESCE(old.series_end,'')
-        )
-    `, [JSON.stringify(filteredRows)]);
-
     const result = await sql.query(`
       WITH incoming_raw AS MATERIALIZED (
         SELECT x.*, e.ord
@@ -136,67 +114,11 @@ export async function POST(req: NextRequest) {
           updated_at = NOW()
         RETURNING id, process_type, operation_type, op_number, scheduled_date, series_start, series_end
       ),
-      moved_entries AS (
-        UPDATE process_entries pe
-        SET schedule_id = target.id
-        FROM process_schedule old
-        CROSS JOIN LATERAL (
-          SELECT u.id
-          FROM upserted u
-          WHERE u.process_type = old.process_type
-            AND u.operation_type = old.operation_type
-            AND u.op_number = old.op_number
-            AND COALESCE(u.series_start,'') = COALESCE(old.series_start,'')
-            AND COALESCE(u.series_end,'') = COALESCE(old.series_end,'')
-          ORDER BY (u.scheduled_date = old.scheduled_date) DESC, u.scheduled_date ASC, u.id
-          LIMIT 1
-        ) target
-        WHERE pe.schedule_id = old.id
-          AND old.id <> target.id
-          AND EXISTS (
-            SELECT 1 FROM incoming scope
-            WHERE scope.process_type = old.process_type
-              AND scope.operation_type = old.operation_type
-          )
-        RETURNING pe.id
-      ),
-      archived AS (
-        UPDATE process_schedule old
-        SET source_status = '__ARCHIVED__', updated_at = NOW()
-        WHERE (
-          EXISTS (
-            SELECT 1 FROM incoming scope
-            WHERE scope.process_type = old.process_type
-              AND scope.operation_type = old.operation_type
-          )
-          OR (
-            old.process_type = 'PLASMA'
-            AND old.operation_type = 'FERRAGEM'
-            AND EXISTS (
-              SELECT 1 FROM incoming scope
-              WHERE scope.process_type = 'PLASMA'
-                AND scope.operation_type IN ('FERRAGEM INFERIOR','FERRAGEM SUPERIOR')
-            )
-          )
-        )
-        AND NOT EXISTS (
-          SELECT 1 FROM incoming i
-          WHERE i.process_type = old.process_type
-            AND i.operation_type = old.operation_type
-            AND i.op_number = old.op_number
-            AND i.scheduled_date = old.scheduled_date
-            AND COALESCE(i.series_start,'') = COALESCE(old.series_start,'')
-            AND COALESCE(i.series_end,'') = COALESCE(old.series_end,'')
-        )
-        RETURNING old.id
-      )
       SELECT
         (SELECT COUNT(*)::int FROM upserted) AS imported,
-        (SELECT COUNT(*)::int FROM moved_entries) AS moved_entries,
-        (SELECT COUNT(*)::int FROM archived) AS archived,
         ((SELECT COUNT(*) FROM incoming_raw) - (SELECT COUNT(*) FROM incoming))::int AS ignored_duplicates
     `, [JSON.stringify(filteredRows)]);
-    return NextResponse.json({ success: true, imported: Number(result[0]?.imported || 0), movedEntries: Number(result[0]?.moved_entries || 0), archived: Number(result[0]?.archived || 0), ignored: Number(result[0]?.ignored_duplicates || 0) });
+    return NextResponse.json({ success: true, imported: Number(result[0]?.imported || 0), movedEntries: 0, archived: 0, ignored: Number(result[0]?.ignored_duplicates || 0) });
   } catch (error) {
     console.error(error);
     return NextResponse.json({ error: 'Não foi possível adicionar a planilha ao banco de produção.' }, { status: 500 });
