@@ -113,7 +113,7 @@ export async function POST(req: NextRequest) {
           planned_quantity = EXCLUDED.planned_quantity, source_status = '__ACTIVE__',
           updated_at = NOW()
         RETURNING id, process_type, operation_type, op_number, scheduled_date, series_start, series_end
-      ),
+      )
       SELECT
         (SELECT COUNT(*)::int FROM upserted) AS imported,
         ((SELECT COUNT(*) FROM incoming_raw) - (SELECT COUNT(*) FROM incoming))::int AS ignored_duplicates
