@@ -26,7 +26,7 @@ export async function POST(req: NextRequest) {
     for (const row of rows) {
       const process = String(row.process_type || '').toUpperCase();
       const stage = String(row.operation_type || '').toUpperCase();
-      const ferragem = (process === 'PLASMA' && ['FERRAGEM INFERIOR','FERRAGEM SUPERIOR'].includes(stage)) || (process === 'DOBRADEIRA' && ['DOBRA','DOBRA SUPERIOR','DOBRA INFERIOR'].includes(stage));
+      const ferragem = (process === 'PLASMA' && ['FERRAGEM','FERRAGEM INFERIOR','FERRAGEM SUPERIOR'].includes(stage)) || (process === 'DOBRADEIRA' && ['DOBRA','DOBRA SUPERIOR','DOBRA INFERIOR'].includes(stage));
       if (!(sectors[process] || []).includes(stage) ||
           !String(row.op_number || '').trim() ||
           !/^\d{4}-\d{2}-\d{2}$/.test(String(row.scheduled_date || '')) ||
@@ -35,6 +35,34 @@ export async function POST(req: NextRequest) {
         return NextResponse.json({ error: 'A planilha contém linhas incompatíveis com a opção escolhida, ou dados inválidos.' }, { status: 400 });
       }
     }
+    // Evita que duas linhas da mesma importação disputem a mesma chave única no UPSERT.
+    // Duplicatas idênticas são ignoradas; linhas com a mesma chave e dados diferentes
+    // são recusadas com mensagem clara para não perder quantidades silenciosamente.
+    const uniqueRows = new Map<string, string>();
+    const filteredRows: typeof rows = [];
+    for (const row of rows) {
+      const key = [
+        String(row.process_type || '').trim().toUpperCase(),
+        String(row.operation_type || '').trim().toUpperCase(),
+        String(row.op_number || '').trim(),
+        String(row.scheduled_date || '').trim(),
+        String(row.series_start || '').trim(),
+        String(row.series_end || '').trim()
+      ].join('|');
+      const signature = JSON.stringify(row);
+      const previous = uniqueRows.get(key);
+      if (previous !== undefined) {
+        if (previous !== signature) {
+          return NextResponse.json({
+            error: 'A planilha contém a mesma OP, atividade, data e série mais de uma vez com dados diferentes. Revise essas linhas antes de importar.'
+          }, { status: 400 });
+        }
+        continue;
+      }
+      uniqueRows.set(key, signature);
+      filteredRows.push(row);
+    }
+
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL ausente');
     const sql = neon(process.env.DATABASE_URL);
     const result = await sql.query(`
@@ -146,7 +174,7 @@ export async function POST(req: NextRequest) {
         (SELECT COUNT(*)::int FROM upserted) AS imported,
         (SELECT COUNT(*)::int FROM moved_entries) AS moved_entries,
         (SELECT COUNT(*)::int FROM archived) AS archived
-    `, [JSON.stringify(rows)]);
+    `, [JSON.stringify(filteredRows)]);
     return NextResponse.json({ success: true, imported: Number(result[0]?.imported || 0), movedEntries: Number(result[0]?.moved_entries || 0), archived: Number(result[0]?.archived || 0), ignored: 0 });
   } catch (error) {
     console.error(error);
