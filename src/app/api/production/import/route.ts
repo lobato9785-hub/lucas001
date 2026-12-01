@@ -65,6 +65,28 @@ export async function POST(req: NextRequest) {
 
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL ausente');
     const sql = neon(process.env.DATABASE_URL);
+    // Migra registros legados em uma instrução separada. Fazer isso dentro do mesmo
+    // comando do UPSERT pode fazer o PostgreSQL tentar alterar a mesma linha duas vezes.
+    await sql.query(`
+      UPDATE process_schedule old
+      SET operation_type = 'DOBRA INFERIOR', updated_at = NOW()
+      WHERE old.process_type = 'DOBRADEIRA'
+        AND old.operation_type = 'DOBRA'
+        AND EXISTS (
+          SELECT 1
+          FROM jsonb_to_recordset($1::jsonb) AS i(
+            process_type text, operation_type text, op_number text,
+            scheduled_date date, series_start text, series_end text
+          )
+          WHERE i.process_type = 'DOBRADEIRA'
+            AND i.operation_type = 'DOBRA INFERIOR'
+            AND i.op_number = old.op_number
+            AND i.scheduled_date = old.scheduled_date
+            AND COALESCE(i.series_start,'') = COALESCE(old.series_start,'')
+            AND COALESCE(i.series_end,'') = COALESCE(old.series_end,'')
+        )
+    `, [JSON.stringify(filteredRows)]);
+
     const result = await sql.query(`
       WITH incoming_raw AS MATERIALIZED (
         SELECT x.*, e.ord
@@ -91,22 +113,6 @@ export async function POST(req: NextRequest) {
           process_type, operation_type, op_number, scheduled_date,
           COALESCE(series_start,''), COALESCE(series_end,''), ord DESC
       ),
-      legacy_dobra AS (
-        UPDATE process_schedule old
-        SET operation_type = 'DOBRA INFERIOR', updated_at = NOW()
-        WHERE old.process_type = 'DOBRADEIRA'
-          AND old.operation_type = 'DOBRA'
-          AND EXISTS (
-            SELECT 1 FROM incoming i
-            WHERE i.process_type = 'DOBRADEIRA'
-              AND i.operation_type = 'DOBRA INFERIOR'
-              AND i.op_number = old.op_number
-              AND i.scheduled_date = old.scheduled_date
-              AND COALESCE(i.series_start,'') = COALESCE(old.series_start,'')
-              AND COALESCE(i.series_end,'') = COALESCE(old.series_end,'')
-          )
-        RETURNING old.id
-      ),
       upserted AS (
         INSERT INTO process_schedule (
           process_type, operation_type, op_number, parent_op, scheduled_date,
@@ -120,7 +126,6 @@ export async function POST(req: NextRequest) {
           product_description, production_line, power_pa, order_quantity,
           planned_quantity, '__ACTIVE__', NOW()
         FROM incoming
-        CROSS JOIN (SELECT COUNT(*) FROM legacy_dobra) migration
         ON CONFLICT (process_type, operation_type, op_number, scheduled_date, series_start, series_end)
         DO UPDATE SET
           parent_op = EXCLUDED.parent_op, client_name = EXCLUDED.client_name,
