@@ -66,15 +66,30 @@ export async function POST(req: NextRequest) {
     if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL ausente');
     const sql = neon(process.env.DATABASE_URL);
     const result = await sql.query(`
-      WITH incoming AS MATERIALIZED (
-        SELECT *
-        FROM json_to_recordset($1::json) AS x(
+      WITH incoming_raw AS MATERIALIZED (
+        SELECT x.*, e.ord
+        FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS e(value, ord)
+        CROSS JOIN LATERAL jsonb_to_record(e.value) AS x(
           process_type text, operation_type text, op_number text, parent_op text,
           scheduled_date date, series_start text, series_end text, client_name text,
           client_code text, product_reference text, product_description text,
           production_line text, power_pa text, order_quantity integer,
           planned_quantity integer, source_status text
         )
+      ),
+      incoming AS MATERIALIZED (
+        SELECT DISTINCT ON (
+          process_type, operation_type, op_number, scheduled_date,
+          COALESCE(series_start,''), COALESCE(series_end,'')
+        )
+          process_type, operation_type, op_number, parent_op, scheduled_date,
+          series_start, series_end, client_name, client_code, product_reference,
+          product_description, production_line, power_pa, order_quantity,
+          planned_quantity, source_status
+        FROM incoming_raw
+        ORDER BY
+          process_type, operation_type, op_number, scheduled_date,
+          COALESCE(series_start,''), COALESCE(series_end,''), ord DESC
       ),
       legacy_dobra AS (
         UPDATE process_schedule old
@@ -173,9 +188,10 @@ export async function POST(req: NextRequest) {
       SELECT
         (SELECT COUNT(*)::int FROM upserted) AS imported,
         (SELECT COUNT(*)::int FROM moved_entries) AS moved_entries,
-        (SELECT COUNT(*)::int FROM archived) AS archived
+        (SELECT COUNT(*)::int FROM archived) AS archived,
+        ((SELECT COUNT(*) FROM incoming_raw) - (SELECT COUNT(*) FROM incoming))::int AS ignored_duplicates
     `, [JSON.stringify(filteredRows)]);
-    return NextResponse.json({ success: true, imported: Number(result[0]?.imported || 0), movedEntries: Number(result[0]?.moved_entries || 0), archived: Number(result[0]?.archived || 0), ignored: 0 });
+    return NextResponse.json({ success: true, imported: Number(result[0]?.imported || 0), movedEntries: Number(result[0]?.moved_entries || 0), archived: Number(result[0]?.archived || 0), ignored: Number(result[0]?.ignored_duplicates || 0) });
   } catch (error) {
     console.error(error);
     return NextResponse.json({ error: 'Não foi possível adicionar a planilha ao banco de produção.' }, { status: 500 });
